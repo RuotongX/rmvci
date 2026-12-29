@@ -10,6 +10,7 @@
 //! bookkeeping. One channel per device slot.
 
 use core::ffi::{c_char, c_long, c_ulong, c_void};
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -58,6 +59,169 @@ struct Slot {
     /// The two are mutually exclusive — one channel per slot.
     host: Option<IsoTp>,
     next_id: u32,
+    /// Set for ISO15765 channels opened on the firmware path: what is needed
+    /// to move one multi-frame write to the host path and back.
+    iso: Option<IsoState>,
+    /// The temporary host-path channel while such a write is in progress.
+    /// `chan` is `None` meanwhile: the adapter has one RX owner.
+    auto: Option<IsoTp>,
+}
+
+/// The firmware sends consecutive frames without waiting for the ECU's flow
+/// control, so an ECU that grants one frame at a time drops the request and
+/// never answers. Techstream's tire-pressure ID registration is one such
+/// request. Writes that need more than one frame therefore go through the
+/// host-side ISO-TP; everything else stays on the firmware path.
+struct IsoState {
+    flags: u32,
+    baud: u32,
+    config: Vec<(u32, u32)>,
+    filter: Option<IsoFilter>,
+    /// Replies already reassembled, as (RxStatus, data).
+    rx: VecDeque<(u32, Vec<u8>)>,
+}
+
+struct IsoFilter {
+    wire_id: u32,
+    mask: Vec<u8>,
+    pattern: Vec<u8>,
+    /// CAN id, plus the address byte with extended addressing.
+    flow: Vec<u8>,
+    ext29: bool,
+}
+
+/// `RMVCI_FIRMWARE_ISOTP=1` keeps every write on the firmware path.
+fn auto_host_enabled() -> bool {
+    std::env::var_os("RMVCI_FIRMWARE_ISOTP").is_none()
+}
+
+impl Slot {
+    fn enter_host(&mut self) -> Result<(), Error> {
+        let (Some(iso), true) = (&self.iso, self.auto.is_none()) else { return Ok(()) };
+        let Some(f) = &iso.filter else { return Ok(()) };
+        let id = |b: &[u8]| CanId::from_wire(b[..4].try_into().unwrap(), f.ext29);
+        let (tx, rx, ext) = (id(&f.flow), id(&f.pattern), f.flow.get(4).copied());
+        let can = CanConfig { bitrate: iso.baud, flags: iso.flags };
+        let mut cfg = IsoTpConfig::new(tx, rx).with_can(can);
+        cfg.n_bs = Duration::from_secs(2);
+        cfg.n_cr = Duration::from_secs(2);
+        self.chan = None;
+        let mut tp = IsoTp::connect_deferred(&self.device, cfg)?;
+        tp.set_endpoints(tx, rx, ext)?;
+        self.auto = Some(tp);
+        Ok(())
+    }
+
+    /// Back to the firmware path, with the caller's settings and filter.
+    fn leave_host(&mut self) -> Result<(), Error> {
+        self.auto = None;
+        let Some(iso) = &self.iso else { return Ok(()) };
+        if self.chan.is_some() {
+            return Ok(());
+        }
+        let mut chan = self.device.connect_raw(ProtocolId::Iso15765, iso.flags, iso.baud)?;
+        for &(param, value) in &iso.config {
+            chan.set_config(param, value)?;
+        }
+        if let Some(f) = &iso.filter {
+            chan.start_filter(
+                f.wire_id,
+                FLOW_CONTROL_FILTER,
+                &f.mask,
+                &f.pattern,
+                Some(&f.flow),
+                f.flow.len(),
+            )?;
+        }
+        self.chan = Some(chan);
+        Ok(())
+    }
+}
+
+/// Send `m` over the host path if it needs more than one frame. `None` means
+/// the caller should use the normal path (which is restored if necessary).
+fn auto_write(channel_id: c_ulong, m: &PassthruMsg) -> Option<c_long> {
+    let mut slots = SLOTS.lock().unwrap();
+    let slot = slot_from_ch(channel_id).and_then(|i| slots[i].as_mut())?;
+    let size = (m.data_size as usize).min(m.data.len());
+    let head = slot.iso.as_ref()?.filter.as_ref().map_or(0, |f| {
+        let n = f.flow.len();
+        let single = if n == 5 { 6 } else { 7 };
+        if size > n + single && m.data[..n] == f.flow[..] { n } else { 0 }
+    });
+    if head == 0 || !auto_host_enabled() {
+        return match slot.auto.is_some().then(|| slot.leave_host()) {
+            Some(Err(e)) => Some(fail(&e)),
+            _ => None,
+        };
+    }
+    if let Err(e) = slot.enter_host() {
+        let _ = slot.leave_host();
+        return Some(fail(&e));
+    }
+    let sent = slot.auto.as_mut()?.send(&m.data[head..size]);
+    Some(match sent {
+        Ok(()) => STATUS_NOERROR,
+        Err(e) => {
+            set_err(format!("multi-frame write failed: {e}"));
+            match e {
+                Error::Codec(_) | Error::IsoTp(_) => ERR_FAILED,
+                other => code_of(&other),
+            }
+        }
+    })
+}
+
+/// Serve replies that arrived over the temporary host path, framed as the
+/// firmware does: a start-of-message indication, then the data (with the
+/// address byte and its RxStatus bit under extended addressing).
+fn auto_read(
+    channel_id: c_ulong,
+    out: &mut [PassthruMsg],
+    timeout: Duration,
+) -> Option<(usize, c_long)> {
+    let mut slots = SLOTS.lock().unwrap();
+    let slot = slot_from_ch(channel_id).and_then(|i| slots[i].as_mut())?;
+    let iso = slot.iso.as_mut()?;
+    if slot.auto.is_none() && iso.rx.is_empty() {
+        return None;
+    }
+    let deadline = Instant::now() + timeout;
+    let mut got = 0;
+    while got < out.len() {
+        if let Some((status, data)) = iso.rx.pop_front() {
+            let o = &mut out[got];
+            let n = data.len().min(o.data.len());
+            o.data[..n].copy_from_slice(&data[..n]);
+            o.protocol_id = ProtocolId::Iso15765.wire();
+            o.rx_status = status;
+            o.tx_flags = 0;
+            o.timestamp = timestamp_micros();
+            o.data_size = n as u32;
+            o.extra_data_index = n as u32;
+            got += 1;
+            continue;
+        }
+        let Some(tp) = slot.auto.as_mut() else { break };
+        match tp.recv(deadline.saturating_duration_since(Instant::now())) {
+            Ok(payload) => {
+                let id = tp.rx_id().to_wire().to_vec();
+                let addr = iso.filter.as_ref().and_then(|f| f.pattern.get(4).copied());
+                let mut data = id.clone();
+                data.extend(addr);
+                data.extend_from_slice(&payload);
+                iso.rx.push_back((RX_START_OF_MESSAGE, id));
+                iso.rx.push_back((if addr.is_some() { ISO15765_ADDR_TYPE } else { 0 }, data));
+            }
+            Err(Error::Timeout(_)) => break,
+            Err(e) => return Some((got, fail(&e))),
+        }
+    }
+    if got == 0 {
+        set_err("no message");
+        return Some((0, ERR_BUFFER_EMPTY));
+    }
+    Some((got, STATUS_NOERROR))
 }
 
 static SLOTS: Mutex<[Option<Slot>; 4]> = Mutex::new([None, None, None, None]);
@@ -177,7 +341,8 @@ pub unsafe extern "system" fn PassThruOpen(name: *const c_void, device_id: *mut 
                 return ERR_DEVICE_NOT_CONNECTED;
             }
         };
-        slots[idx] = Some(Slot { device, chan: None, host: None, next_id: 1 });
+        slots[idx] =
+            Some(Slot { device, chan: None, host: None, next_id: 1, iso: None, auto: None });
         unsafe { *device_id = (idx + 1) as c_ulong };
         STATUS_NOERROR
     })
@@ -196,9 +361,10 @@ pub extern "system" fn PassThruClose(device_id: c_ulong) -> c_long {
         // the encrypted session (0x02).
         // Wait for the port to be released: hosts such as Techstream close
         // the test session and reopen at once.
-        let Slot { device, chan, host, .. } = slot;
+        let Slot { device, chan, host, auto, .. } = slot;
         drop(chan);
         drop(host);
+        drop(auto);
         device.close();
         STATUS_NOERROR
     })
@@ -238,6 +404,8 @@ pub unsafe extern "system" fn PassThruConnect(
         // leaked the old channel in the firmware).
         slot.chan = None;
         slot.host = None;
+        slot.auto = None;
+        slot.iso = None;
 
         // Host-path ISO15765: run ISO-TP host-side over raw CAN (protocol 5).
         // Only meaningful for ISO15765; the vendor bit is stripped either way.
@@ -258,6 +426,15 @@ pub unsafe extern "system" fn PassThruConnect(
         match slot.device.connect_raw(proto, flags & !RMVCI_HOST_ISOTP, baud_rate as u32) {
             Ok(chan) => {
                 slot.chan = Some(chan);
+                if proto == ProtocolId::Iso15765 {
+                    slot.iso = Some(IsoState {
+                        flags: flags & !RMVCI_HOST_ISOTP,
+                        baud: baud_rate as u32,
+                        config: Vec::new(),
+                        filter: None,
+                        rx: VecDeque::new(),
+                    });
+                }
                 unsafe { *channel_id = (slot_from_dev(device_id).unwrap() + 0x100) as c_ulong };
                 STATUS_NOERROR
             }
@@ -272,10 +449,12 @@ pub extern "system" fn PassThruDisconnect(channel_id: c_ulong) -> c_long {
         let mut slots = SLOTS.lock().unwrap();
         let slot = slot_from_ch(channel_id).and_then(|i| slots[i].as_mut());
         match slot {
-            Some(slot) if slot.chan.is_some() || slot.host.is_some() => {
+            Some(slot) if slot.chan.is_some() || slot.host.is_some() || slot.auto.is_some() => {
                 // 0x08 on the wire for either channel kind; the session stays up.
                 drop(slot.chan.take());
                 drop(slot.host.take());
+                drop(slot.auto.take());
+                slot.iso = None;
                 STATUS_NOERROR
             }
             _ => {
@@ -288,7 +467,14 @@ pub extern "system" fn PassThruDisconnect(channel_id: c_ulong) -> c_long {
 
 fn with_chan(channel_id: c_ulong, f: impl FnOnce(&mut Slot) -> c_long) -> c_long {
     let mut slots = SLOTS.lock().unwrap();
-    match slot_from_ch(channel_id).and_then(|i| slots[i].as_mut()) {
+    let mut slot = slot_from_ch(channel_id).and_then(|i| slots[i].as_mut());
+    if let Some(slot) = slot.as_mut()
+        && slot.auto.is_some()
+        && let Err(e) = slot.leave_host()
+    {
+        return fail(&e);
+    }
+    match slot {
         Some(slot) if slot.chan.is_some() => f(slot),
         _ => {
             set_err("invalid channel id");
@@ -450,6 +636,15 @@ pub unsafe extern "system" fn PassThruStartMsgFilter(
             ) {
                 Ok(()) => {
                     unsafe { *filter_id = wire_id as c_ulong };
+                    if let (Some(iso), Some(f)) = (slot.iso.as_mut(), flow) {
+                        iso.filter = Some(IsoFilter {
+                            wire_id,
+                            mask: mask.data[..idlen].to_vec(),
+                            pattern: pattern.data[..idlen].to_vec(),
+                            flow: f.data[..idlen].to_vec(),
+                            ext29: f.tx_flags & CAN_29BIT_ID != 0,
+                        });
+                    }
                     STATUS_NOERROR
                 }
                 Err(e) => {
@@ -470,6 +665,11 @@ pub extern "system" fn PassThruStopMsgFilter(channel_id: c_ulong, filter_id: c_u
             return code;
         }
         with_chan(channel_id, |slot| {
+            if let Some(iso) = slot.iso.as_mut()
+                && iso.filter.as_ref().is_some_and(|f| f.wire_id == filter_id as u32)
+            {
+                iso.filter = None;
+            }
             match slot.chan.as_mut().unwrap().stop_filter(filter_id as u32) {
                 Ok(()) => STATUS_NOERROR,
                 Err(e) => {
@@ -494,6 +694,14 @@ pub unsafe extern "system" fn PassThruWriteMsgs(
         if msg.is_null() || num_msgs.is_null() || unsafe { *num_msgs } == 0 {
             set_err("NULL/empty msg");
             return ERR_NULL_PARAMETER;
+        }
+        if unsafe { *num_msgs } == 1
+            && let Some(code) = auto_write(channel_id, unsafe { &*msg })
+        {
+            if code != STATUS_NOERROR {
+                unsafe { *num_msgs = 0 };
+            }
+            return code;
         }
         // Host-path ISO15765: each message is [4-byte id][ISO-TP payload]; the
         // host client segments it (correct FF_DL, honored BS/STmin) to the tx
@@ -563,6 +771,15 @@ pub unsafe extern "system" fn PassThruReadMsgs(
         if msg.is_null() || num_msgs.is_null() || unsafe { *num_msgs } == 0 {
             set_err("NULL/empty msg");
             return ERR_NULL_PARAMETER;
+        }
+        {
+            let out = unsafe { std::slice::from_raw_parts_mut(msg, *num_msgs as usize) };
+            #[allow(clippy::useless_conversion)]
+            let wait = Duration::from_millis(timeout.max(1).into());
+            if let Some((got, code)) = auto_read(channel_id, out, wait) {
+                unsafe { *num_msgs = got as c_ulong };
+                return code;
+            }
         }
         // Host-path ISO15765: reassemble whole messages and hand them back as
         // [4-byte rx id][payload], matching the firmware path's framing.
@@ -695,6 +912,10 @@ pub unsafe extern "system" fn PassThruIoctl(
                 if let Err(e) = slot.chan.as_mut().unwrap().set_config(p.parameter, p.value) {
                     set_err(format!("set_config({}) failed: {e}", p.parameter));
                     return code_of(&e);
+                }
+                if let Some(iso) = slot.iso.as_mut() {
+                    iso.config.retain(|&(id, _)| id != p.parameter);
+                    iso.config.push((p.parameter, p.value));
                 }
             }
             STATUS_NOERROR

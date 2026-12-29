@@ -133,6 +133,14 @@ it — this is a general J2534 driver, not just a Prius reader:
   stays the fast firmware path. In the native API the same choice is the
   `IsoTpPath` argument to `IsoTp::new`. NB: the cable has a single global RX
   owner, so a channel is one or the other, never both at once.
+- **Multi-frame writes switch to the host path by themselves** — on an ordinary
+  ISO15765 channel, a single message that needs more than one CAN frame goes out
+  host-side over raw CAN, and the next short write returns to the firmware
+  path. The firmware sends all consecutive frames after the first flow control,
+  so an ECU that grants one frame at a time drops the request and never
+  answers. Techstream's tire-pressure sensor ID registration on a Lexus IS300h
+  is one such request. Set `RMVCI_FIRMWARE_ISOTP=1` to keep every write on the
+  firmware path, and `RMVCI_LOG=<file>` to log the host-path CAN frames.
 
 > **Bench-verify pending.** Three wire behaviours are derived from the firmware
 > RE and not yet confirmed on hardware: the `GET_CONFIG`/`READ_VBATT` reply

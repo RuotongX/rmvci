@@ -9,6 +9,7 @@ break the API.
 - `poll` waits at least 250 ms for the adapter's reply to a READ_MSG poll. It
   used to give up when the caller's deadline was closer than one USB round
   trip, which lost messages and could declare a healthy adapter wedged.
+- `RMVCI_LOG=<file>` appends every host-path CAN frame to a file.
 
 ## rmvci-core 0.1.0 — 2026-10-16
 

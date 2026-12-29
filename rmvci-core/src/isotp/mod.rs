@@ -339,9 +339,20 @@ impl IsoTp {
                     // discriminate it here when extended addressing is on.
                     && cfg.ext_addr.is_none_or(|a| m.data.get(4) == Some(&a)) =>
             {
+                Self::log_frame("rx", cfg.rx_id, &m.data[4..]);
                 Ok(Some(m))
             }
             _ => Ok(None),
+        }
+    }
+
+    /// One host-path CAN frame, appended to the file named by `RMVCI_LOG`.
+    fn log_frame(dir: &str, id: CanId, frame: &[u8]) {
+        use std::io::Write;
+        let Some(path) = std::env::var_os("RMVCI_LOG") else { return };
+        let ms = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis());
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{ms} {dir} {:02x?} {frame:02x?}", id.to_wire());
         }
     }
 
@@ -351,7 +362,10 @@ impl IsoTp {
             TxMachine::with_addr(payload, cfg.padding, cfg.n_bs, cfg.wft_max, cfg.ext_addr)?;
         loop {
             match tx.next(Instant::now())? {
-                TxAction::Send(frame) => self.host_chan().send(cfg.tx_id, &frame)?,
+                TxAction::Send(frame) => {
+                    Self::log_frame("tx", cfg.tx_id, &frame);
+                    self.host_chan().send(cfg.tx_id, &frame)?
+                }
                 TxAction::WaitFc { deadline } => {
                     let now = Instant::now();
                     if now >= deadline {
@@ -387,7 +401,10 @@ impl IsoTp {
             let budget = (deadline - now).min(Duration::from_millis(200));
             if let Some(m) = self.poll_frame(budget)? {
                 match rx.on_frame(&m.data[4..], Instant::now())? {
-                    RxEvent::SendFc(fc) => self.host_chan().send(cfg.tx_id, &fc)?,
+                    RxEvent::SendFc(fc) => {
+                        Self::log_frame("tx", cfg.tx_id, &fc);
+                        self.host_chan().send(cfg.tx_id, &fc)?
+                    }
                     RxEvent::Done(payload) => return Ok(payload),
                     RxEvent::Continue => {}
                 }
