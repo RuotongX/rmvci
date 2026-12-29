@@ -194,7 +194,12 @@ pub extern "system" fn PassThruClose(device_id: c_ulong) -> c_long {
         // Drop order does the wire teardown: channel drop sends the
         // per-channel disconnect (0x08), the last Device handle drop closes
         // the encrypted session (0x02).
-        drop(slot);
+        // Wait for the port to be released: hosts such as Techstream close
+        // the test session and reopen at once.
+        let Slot { device, chan, host, .. } = slot;
+        drop(chan);
+        drop(host);
+        device.close();
         STATUS_NOERROR
     })
 }
