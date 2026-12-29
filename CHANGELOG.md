@@ -4,6 +4,12 @@ All notable changes to the published crates. This project follows
 [Semantic Versioning](https://semver.org/); while at `0.x`, a minor bump may
 break the API.
 
+## Unreleased
+
+- `poll` waits at least 250 ms for the adapter's reply to a READ_MSG poll. It
+  used to give up when the caller's deadline was closer than one USB round
+  trip, which lost messages and could declare a healthy adapter wedged.
+
 ## rmvci-core 0.1.0 — 2026-10-16
 
 First public release.

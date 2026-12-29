@@ -21,6 +21,13 @@ use crate::types::{Cmd, ProtocolId, RxMsg};
 /// and requests fail fast instead of each eating a full timeout.
 const WEDGE_THRESHOLD: u8 = 3;
 
+/// Shortest wait for the adapter's reply to a READ_MSG poll. The adapter
+/// answers at once, message or not, but the USB round trip takes about 16 ms.
+/// Giving up earlier because the caller's deadline is near would lose a
+/// message already taken from the adapter's queue, and three such misses in a
+/// row would count as a wedged adapter.
+const POLL_REPLY_FLOOR: Duration = Duration::from_millis(250);
+
 pub(crate) enum Request {
     /// Encrypt an inner command, send it, return the decrypted reply inner.
     Transact {
@@ -268,7 +275,7 @@ impl<T: Transport> Actor<T> {
         if let Some(m) = self.queues.get_mut(&proto).and_then(VecDeque::pop_front) {
             return Ok(Some(m));
         }
-        let resp = self.transact(&inner::read_poll(proto), timeout)?;
+        let resp = self.transact(&inner::read_poll(proto), timeout.max(POLL_REPLY_FLOOR))?;
         let parsed = inner::parse_read_reply(&resp)?;
         if parsed.msg.is_empty() {
             Ok(None)
