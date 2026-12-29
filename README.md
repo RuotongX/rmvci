@@ -7,6 +7,8 @@
 > Techstream v18 in Wine 11.23 on an Apple Silicon Mac. The branch
 > [`techstream-fixes`](https://github.com/RuotongX/rmvci/tree/techstream-fixes)
 > has the same changes without this note.
+>
+> To run Techstream itself on a Mac, see [techstream-wine-mac](https://github.com/RuotongX/techstream-wine-mac).
 
 A Rust driver for the Toyota **Mini-VCI** J2534 cable (XHorse M-VCI: FTDI
 FT232R + NXP LPC2119 running "J2534 MINI V1.03"). Hardware-tested on Linux
