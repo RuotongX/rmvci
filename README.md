@@ -1,5 +1,13 @@
 # rMVCI
 
+> **This is a fork of [FletcherD/rmvci](https://github.com/FletcherD/rmvci)**, who
+> wrote the driver. It adds three fixes for running Toyota Techstream through
+> the J2534 library, most importantly for tire-pressure sensor ID registration,
+> which fails with this cable otherwise. Tested on one car, a Lexus IS300h, with
+> Techstream v18 in Wine 11.23 on an Apple Silicon Mac. The branch
+> [`techstream-fixes`](https://github.com/RuotongX/rmvci/tree/techstream-fixes)
+> has the same changes without this note.
+
 A Rust driver for the Toyota **Mini-VCI** J2534 cable (XHorse M-VCI: FTDI
 FT232R + NXP LPC2119 running "J2534 MINI V1.03"). Hardware-tested on Linux
 (x86_64 and aarch64) and Android; CI also builds it for macOS and Windows.
